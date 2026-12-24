@@ -1,0 +1,399 @@
+<?php
+require 'config.php';
+requireLogin();
+
+$msg = '';
+
+// 處理 Create (送出安檢報告) - 使用 Transaction 寫入
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['submit_inspection'])) {
+    $port_id = (int) $_POST['port_id'];
+    $age_id = (int) $_POST['age_id'];
+    $ship_name = trim($_POST['ship_name']);
+    $def_ids = $_POST['deficiencies'] ?? [];
+    $note = trim($_POST['inspector_note'] ?? '');
+
+    if (empty($ship_name)) {
+        $msg = '<div class="alert alert-warning">請輸入受檢船舶名稱。</div>';
+    } else {
+        try {
+            $pdo->beginTransaction();
+
+            // 1. 取得該航務中心的歷史留置率
+            $stmt = $pdo->prepare("SELECT detention_rate FROM ports WHERE id = ?");
+            $stmt->execute([$port_id]);
+            $port = $stmt->fetch();
+            $port_risk = $port ? ($port['detention_rate'] * 0.6) : 0; // 港口基礎風險
+
+            // 2. 取得船齡風險加成
+            $stmt = $pdo->prepare("SELECT risk_bonus FROM ship_ages WHERE id = ?");
+            $stmt->execute([$age_id]);
+            $age = $stmt->fetch();
+            $age_risk = $age ? (float) $age['risk_bonus'] : 0;
+
+            // 3. 計算勾選缺失的加權分數總和
+            $def_score = 0;
+            if (!empty($def_ids)) {
+                $placeholders = implode(',', array_fill(0, count($def_ids), '?'));
+                $stmt = $pdo->prepare("SELECT SUM(weight_score) as total_weight FROM deficiency_types WHERE id IN ($placeholders)");
+                $stmt->execute($def_ids);
+                $res = $stmt->fetch();
+                $def_score = (float) $res['total_weight'];
+            }
+
+            // 4. 總風險分數 (最高 100 分)
+            $total_risk = min(100, round($port_risk + $age_risk + $def_score, 2));
+
+            // 5. 對應 FORM-B 缺失處置代碼 (依 PDF 附錄 3)
+            if (empty($def_ids)) {
+                $action_code = '10';
+                $action_desc = '無缺失 / 已改正 (存查放行)';
+                $is_detained = 0;
+            } elseif ($total_risk >= 70) {
+                $action_code = '30';
+                $action_desc = '導致留置 (通知 VTS、船旗國及 RO)';
+                $is_detained = 1;
+            } elseif ($total_risk >= 45) {
+                $action_code = '17';
+                $action_desc = '開航前改正';
+                $is_detained = 0;
+            } elseif ($total_risk >= 25) {
+                $action_code = '16';
+                $action_desc = '14 天內改正';
+                $is_detained = 0;
+            } else {
+                $action_code = '15';
+                $action_desc = '於下一港口改正';
+                $is_detained = 0;
+            }
+
+            // 6. 寫入 sim_records
+            $stmt = $pdo->prepare("INSERT INTO sim_records (user_id, port_id, age_id, ship_name, risk_score, action_code, action_desc, is_detained, inspector_note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)");
+            $stmt->execute([$_SESSION['user_id'], $port_id, $age_id, $ship_name, $total_risk, $action_code, $action_desc, $is_detained, $note]);
+            $record_id = $pdo->lastInsertId();
+
+            // 7. 寫入多對多關聯表
+            if (!empty($def_ids)) {
+                $stmt = $pdo->prepare("INSERT INTO sim_record_deficiencies (record_id, deficiency_id) VALUES (?, ?)");
+                foreach ($def_ids as $did) {
+                    $stmt->execute([$record_id, (int) $did]);
+                }
+            }
+            // 8. 同步更新 monthly_stats 當月統計（讓折線圖也會跟著即時變動）
+            $current_ym = date('Y-m');
+            $has_def = !empty($def_ids) ? 1 : 0; // 有勾選缺失就 +1
+
+            $stmt = $pdo->prepare("
+    INSERT INTO monthly_stats (`year_month`, checked_count, deficiency_count, detained_count, deficiency_rate, detention_rate)
+    VALUES (?, 1, ?, ?, ?, ?)
+    ON DUPLICATE KEY UPDATE
+        checked_count = checked_count + 1,
+        deficiency_count = deficiency_count + VALUES(deficiency_count),
+        detained_count = detained_count + VALUES(detained_count),
+        deficiency_rate = (deficiency_count + VALUES(deficiency_count)) / (checked_count + 1),
+        detention_rate = (detained_count + VALUES(detained_count)) / (checked_count + 1)
+");
+            $stmt->execute([
+                $current_ym,
+                $has_def,
+                $is_detained,
+                $has_def,      // 如果是新月份的第 1 筆，比率就是 1 或 0
+                $is_detained
+            ]);
+
+            $pdo->commit();
+            $alertType = $is_detained ? 'danger' : 'success';
+            $msg = "<div class='alert alert-{$alertType}'>安檢報告已送出！船舶 <strong>" . htmlspecialchars($ship_name) . "</strong> 留置風險分數為 <strong>{$total_risk}</strong> 分，處置代碼：<strong>[{$action_code}] {$action_desc}</strong></div>";
+        } catch (Exception $e) {
+            $pdo->rollBack();
+            $msg = '<div class="alert alert-danger">儲存失敗：' . $e->getMessage() . '</div>';
+        }
+    }
+}
+
+// 處理 Delete (刪除紀錄)
+if (isset($_GET['delete'])) {
+    $del_id = (int) $_GET['delete'];
+    $stmt = $pdo->prepare("DELETE FROM sim_records WHERE id = ? AND user_id = ?");
+    $stmt->execute([$del_id, $_SESSION['user_id']]);
+    header("Location: index.php");
+    exit;
+}
+
+// 讀取表單選項資料
+$ports = $pdo->query("SELECT * FROM ports ORDER BY id")->fetchAll();
+$ages = $pdo->query("SELECT * FROM ship_ages ORDER BY id")->fetchAll();
+$deficiencies = $pdo->query("SELECT * FROM deficiency_types ORDER BY deficiency_count DESC")->fetchAll();
+
+// Read: 使用 SELECT ... JOIN 查詢所有模擬紀錄
+$records_sql = "
+    SELECT 
+        r.*, 
+        u.username, 
+        p.port_name,
+        a.age_group,
+        GROUP_CONCAT(d.category_zh SEPARATOR '、') AS def_list
+    FROM sim_records r
+    JOIN users u ON r.user_id = u.id
+    JOIN ports p ON r.port_id = p.id
+    JOIN ship_ages a ON r.age_id = a.id
+    LEFT JOIN sim_record_deficiencies srd ON r.id = srd.record_id
+    LEFT JOIN deficiency_types d ON srd.deficiency_id = d.id
+    GROUP BY r.id
+    ORDER BY r.created_at DESC
+";
+$records = $pdo->query($records_sql)->fetchAll();
+
+// 圖表 1：各航務中心模擬平均風險分數
+$chart1 = $pdo->query("
+    SELECT p.port_name, COALESCE(AVG(r.risk_score), 0) as avg_risk
+    FROM ports p
+    LEFT JOIN sim_records r ON p.id = r.port_id
+    GROUP BY p.id
+")->fetchAll();
+$port_labels = json_encode(array_column($chart1, 'port_name'));
+$port_risks = json_encode(array_map(fn($x) => round($x['avg_risk'], 1), $chart1));
+
+// 圖表 2：Excel 月份趨勢資料
+$chart2 = $pdo->query("SELECT * FROM monthly_stats ORDER BY `year_month` ASC")->fetchAll();
+$ym_labels = json_encode(array_column($chart2, 'year_month'));
+$ym_def_rates = json_encode(array_map(fn($x) => round($x['deficiency_rate'] * 100, 1), $chart2));
+$ym_det_rates = json_encode(array_map(fn($x) => round($x['detention_rate'] * 100, 1), $chart2));
+?>
+<!DOCTYPE html>
+<html lang="zh-Hant">
+
+<head>
+    <meta charset="UTF-8">
+    <title>航港安檢模擬器 - PSC</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <style>
+    body {
+        /* 載入背景圖片並固定滿版 */
+        background: url('bg.jpg') no-repeat center center fixed;
+        background-size: cover;
+        /* 加上一層淡淡的白色遮罩，避免背景太搶眼影響文字閱讀 */
+        box-shadow: inset 0 0 0 2000px rgba(255, 255, 255, 0.25);
+    }
+
+    /* 讓卡片帶有微透明的毛玻璃質感，文字清楚又能隱約看到背景 */
+    .card {
+        background-color: rgba(255, 255, 255, 0.9) !important;
+        backdrop-filter: blur(4px);
+    }
+</style>
+</head>
+
+<body class="bg-light">
+    <nav class="navbar navbar-dark bg-dark mb-4">
+        <div class="container">
+            <span class="navbar-brand mb-0 h1">航港安檢模擬器 (PSC Inspector)</span>
+            <div class="d-flex align-items-center text-white">
+                <span class="me-3">檢查官：<strong><?= htmlspecialchars($_SESSION['username']) ?></strong></span>
+                <a href="logout.php" class="btn btn-outline-light btn-sm">登出</a>
+            </div>
+        </div>
+    </nav>
+
+    <div class="container pb-5">
+        <?= $msg ?>
+
+        <div class="row g-4">
+            <!-- 左側：模擬器表單 (Create) -->
+            <div class="col-lg-5">
+                <div class="card shadow-sm h-100">
+                    <div class="card-header bg-primary text-white">
+                        <h5 class="mb-0">執行港口安檢模擬</h5>
+                    </div>
+                    <div class="card-body">
+                        <form method="POST">
+                            <div class="mb-3">
+                                <label class="form-label fw-bold">選擇檢查航務中心</label>
+                                <select name="port_id" class="form-select" required>
+                                    <?php foreach ($ports as $p): ?>
+                                        <option value="<?= $p['id'] ?>">
+                                            <?= htmlspecialchars($p['port_name']) ?> (留置率: <?= $p['detention_rate'] ?>%)
+                                        </option>
+                                    <?php endforeach; ?>
+                                </select>
+                            </div>
+
+                            <div class="row">
+                                <div class="col-md-7 mb-3">
+                                    <label class="form-label fw-bold">受檢船舶名稱</label>
+                                    <input type="text" name="ship_name" class="form-control" placeholder="例如：EVER OCEAN"
+                                        required>
+                                </div>
+                                <div class="col-md-5 mb-3">
+                                    <label class="form-label fw-bold">船齡區間</label>
+                                    <select name="age_id" class="form-select" required>
+                                        <?php foreach ($ages as $a): ?>
+                                            <option value="<?= $a['id'] ?>">
+                                                <?= htmlspecialchars($a['age_group']) ?> (+<?= $a['risk_bonus'] ?>)
+                                            </option>
+                                        <?php endforeach; ?>
+                                    </select>
+                                </div>
+                            </div>
+
+                            <div class="mb-3">
+                                <label class="form-label fw-bold">勾選查獲的缺失類型</label>
+                                <div class="border rounded p-2 bg-white" style="max-height: 240px; overflow-y: auto;">
+                                    <?php foreach ($deficiencies as $d): ?>
+                                        <div class="form-check mb-2">
+                                            <input class="form-check-input" type="checkbox" name="deficiencies[]"
+                                                value="<?= $d['id'] ?>" id="def_<?= $d['id'] ?>">
+                                            <label class="form-check-label small" for="def_<?= $d['id'] ?>">
+                                                <strong><?= htmlspecialchars($d['category_zh']) ?></strong>
+                                                <span class="badge bg-secondary">+<?= $d['weight_score'] ?></span>
+                                            </label>
+                                        </div>
+                                    <?php endforeach; ?>
+                                </div>
+                            </div>
+
+                            <div class="mb-3">
+                                <label class="form-label fw-bold">檢查官備註</label>
+                                <textarea name="inspector_note" class="form-control" rows="2"
+                                    placeholder="填寫現場處置建議..."></textarea>
+                            </div>
+
+                            <button type="submit" name="submit_inspection" class="btn btn-primary w-100">送出安檢報告並產生
+                                FORM-B 代碼</button>
+                        </form>
+                    </div>
+                </div>
+            </div>
+
+            <!-- 右側：雙即時統計圖表 -->
+            <div class="col-lg-7 d-flex flex-column gap-4">
+                <div class="card shadow-sm">
+                    <div class="card-header bg-dark text-white">
+                        <h6 class="mb-0">各航務中心模擬平均留置風險</h6>
+                    </div>
+                    <div class="card-body">
+                        <canvas id="riskChart" height="120"></canvas>
+                    </div>
+                </div>
+                <div class="card shadow-sm">
+                    <div class="card-header bg-secondary text-white">
+                        <h6 class="mb-0">2025–2026 月份缺失率與留置率趨勢</h6>
+                    </div>
+                    <div class="card-body">
+                        <canvas id="trendChart" height="120"></canvas>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- 下方：歷史紀錄與比較表 (Read / Update / Delete) -->
+        <div class="card shadow-sm mt-4">
+            <div class="card-header bg-white d-flex justify-content-between align-items-center">
+                <h5 class="mb-0">所有檢查官模擬紀錄 (sim_records)</h5>
+                <span class="text-muted small">共 <?= count($records) ?> 筆紀錄</span>
+            </div>
+            <div class="table-responsive">
+                <table class="table table-hover align-middle mb-0">
+                    <thead class="table-light">
+                        <tr>
+                            <th>時間</th>
+                            <th>檢查官</th>
+                            <th>航務中心</th>
+                            <th>船名 / 船齡</th>
+                            <th>查獲缺失</th>
+                            <th>風險分數</th>
+                            <th>FORM-B 處置代碼</th>
+                            <th>備註</th>
+                            <th>操作</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        <?php if (empty($records)): ?>
+                            <tr>
+                                <td colspan="9" class="text-center py-4 text-muted">目前尚無模擬紀錄，請先在上方送出第一筆安檢報告！</td>
+                            </tr>
+                        <?php endif; ?>
+                        <?php foreach ($records as $r): ?>
+                            <tr>
+                                <td class="small text-muted"><?= date('m/d H:i', strtotime($r['created_at'])) ?></td>
+                                <td><?= htmlspecialchars($r['username']) ?></td>
+                                <td class="small"><?= htmlspecialchars($r['port_name']) ?></td>
+                                <td>
+                                    <div class="fw-bold"><?= htmlspecialchars($r['ship_name']) ?></div>
+                                    <div class="small text-muted"><?= htmlspecialchars($r['age_group']) ?></div>
+                                </td>
+                                <td class="small" style="max-width: 200px;">
+                                    <?= $r['def_list'] ? htmlspecialchars($r['def_list']) : '<span class="text-muted">無缺失</span>' ?>
+                                </td>
+                                <td>
+                                    <span
+                                        class="badge <?= $r['risk_score'] >= 70 ? 'bg-danger' : ($r['risk_score'] >= 45 ? 'bg-warning text-dark' : 'bg-success') ?>">
+                                        <?= $r['risk_score'] ?>
+                                    </span>
+                                </td>
+                                <td class="small">
+                                    <span class="badge bg-dark"><?= htmlspecialchars($r['action_code']) ?></span>
+                                    <span
+                                        class="<?= $r['is_detained'] ? 'text-danger fw-bold' : '' ?>"><?= htmlspecialchars($r['action_desc']) ?></span>
+                                </td>
+                                <td class="small"><?= htmlspecialchars($r['inspector_note']) ?></td>
+                                <td>
+                                    <?php if ($r['user_id'] == $_SESSION['user_id']): ?>
+                                        <a href="edit.php?id=<?= $r['id'] ?>" class="btn btn-sm btn-outline-primary">編輯</a>
+                                        <a href="index.php?delete=<?= $r['id'] ?>" class="btn btn-sm btn-outline-danger"
+                                            onclick="return confirm('確定要刪除此筆紀錄嗎？');">刪除</a>
+                                    <?php else: ?>
+                                        <span class="text-muted small">僅限檢視</span>
+                                    <?php endif; ?>
+                                </td>
+                            </tr>
+                        <?php endforeach; ?>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        // 圖表 1：各航務中心模擬平均風險
+        new Chart(document.getElementById('riskChart'), {
+            type: 'bar',
+            data: {
+                labels: <?= $port_labels ?>,
+                datasets: [{
+                    label: '平均風險分數',
+                    data: <?= $port_risks ?>,
+                    backgroundColor: 'rgba(13, 110, 253, 0.7)'
+                }]
+            },
+            options: { responsive: true, scales: { y: { beginAtZero: true, max: 100 } } }
+        });
+
+        // 圖表 2：Excel 月份缺失率與留置率趨勢
+        new Chart(document.getElementById('trendChart'), {
+            type: 'line',
+            data: {
+                labels: <?= $ym_labels ?>,
+                datasets: [
+                    {
+                        label: '缺失率 (%)',
+                        data: <?= $ym_def_rates ?>,
+                        borderColor: 'rgba(255, 193, 7, 1)',
+                        backgroundColor: 'rgba(255, 193, 7, 0.2)',
+                        tension: 0.3
+                    },
+                    {
+                        label: '留置率 (%)',
+                        data: <?= $ym_det_rates ?>,
+                        borderColor: 'rgba(220, 53, 69, 1)',
+                        backgroundColor: 'rgba(220, 53, 69, 0.2)',
+                        tension: 0.3
+                    }
+                ]
+            },
+            options: { responsive: true, scales: { y: { beginAtZero: true, max: 100 } } }
+        });
+    </script>
+</body>
+
+</html>
