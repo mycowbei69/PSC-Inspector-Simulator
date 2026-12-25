@@ -228,7 +228,7 @@ $ym_det_rates = json_encode(array_column($chart2_data, 'det_rate'));
                                 <select name="port_id" class="form-select" required>
                                     <?php foreach ($ports as $p): ?>
                                         <option value="<?= $p['id'] ?>">
-                                            <?= htmlspecialchars($p['port_name']) ?> (114年留置率: <?= $p['detention_rate'] ?>%)
+                                            <?= htmlspecialchars($p['port_name']) ?> 
                                         </option>
                                     <?php endforeach; ?>
                                 </select>
