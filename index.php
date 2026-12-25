@@ -78,27 +78,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['submit_inspection']))
                     $stmt->execute([$record_id, (int) $did]);
                 }
             }
-            // 8. 同步更新 monthly_stats 當月統計（讓折線圖也會跟著即時變動）
-            $current_ym = date('Y-m');
-            $has_def = !empty($def_ids) ? 1 : 0; // 有勾選缺失就 +1
-
-            $stmt = $pdo->prepare("
-    INSERT INTO monthly_stats (`year_month`, checked_count, deficiency_count, detained_count, deficiency_rate, detention_rate)
-    VALUES (?, 1, ?, ?, ?, ?)
-    ON DUPLICATE KEY UPDATE
-        checked_count = checked_count + 1,
-        deficiency_count = deficiency_count + VALUES(deficiency_count),
-        detained_count = detained_count + VALUES(detained_count),
-        deficiency_rate = (deficiency_count + VALUES(deficiency_count)) / (checked_count + 1),
-        detention_rate = (detained_count + VALUES(detained_count)) / (checked_count + 1)
-");
-            $stmt->execute([
-                $current_ym,
-                $has_def,
-                $is_detained,
-                $has_def,      // 如果是新月份的第 1 筆，比率就是 1 或 0
-                $is_detained
-            ]);
 
             $pdo->commit();
             $alertType = $is_detained ? 'danger' : 'success';
@@ -153,11 +132,48 @@ $chart1 = $pdo->query("
 $port_labels = json_encode(array_column($chart1, 'port_name'));
 $port_risks = json_encode(array_map(fn($x) => round($x['avg_risk'], 1), $chart1));
 
-// 圖表 2：Excel 月份趨勢資料
-$chart2 = $pdo->query("SELECT * FROM monthly_stats ORDER BY `year_month` ASC")->fetchAll();
-$ym_labels = json_encode(array_column($chart2, 'year_month'));
-$ym_def_rates = json_encode(array_map(fn($x) => round($x['deficiency_rate'] * 100, 1), $chart2));
-$ym_det_rates = json_encode(array_map(fn($x) => round($x['detention_rate'] * 100, 1), $chart2));
+// 圖表 2：歷史資料 (monthly_stats) + 模擬紀錄 (sim_records) 自動合併
+$chart2_data = [];
+
+// 1. 先讀取歷史 Excel 資料
+$rows = $pdo->query("SELECT `year_month`, deficiency_rate, detention_rate FROM monthly_stats ORDER BY `year_month` ASC")->fetchAll();
+foreach ($rows as $r) {
+    $chart2_data[$r['year_month']] = [
+        'def_rate' => round($r['deficiency_rate'] * 100, 1),
+        'det_rate' => round($r['detention_rate'] * 100, 1)
+    ];
+}
+
+// 2. 直接從 sim_records 即時統計各月真實缺失率與留置率（修正重複計算問題，並確保上限 100）
+$sim_rows = $pdo->query("
+    SELECT 
+        DATE_FORMAT(r.created_at, '%Y-%m') AS ym,
+        COUNT(*) AS total_cnt,
+        SUM(CASE WHEN d.def_cnt > 0 THEN 1 ELSE 0 END) AS def_cnt,
+        SUM(r.is_detained) AS det_cnt
+    FROM sim_records r
+    LEFT JOIN (
+        SELECT record_id, COUNT(*) AS def_cnt
+        FROM sim_record_deficiencies
+        GROUP BY record_id
+    ) d ON r.id = d.record_id
+    GROUP BY ym
+    ORDER BY ym ASC
+")->fetchAll();
+
+foreach ($sim_rows as $s) {
+    if ($s['total_cnt'] > 0) {
+        $chart2_data[$s['ym']] = [
+            'def_rate' => min(100, round(($s['def_cnt'] / $s['total_cnt']) * 100, 1)),
+            'det_rate' => min(100, round(($s['det_cnt'] / $s['total_cnt']) * 100, 1))
+        ];
+    }
+}
+
+ksort($chart2_data); // 確保月份由小到大排序
+$ym_labels = json_encode(array_keys($chart2_data));
+$ym_def_rates = json_encode(array_column($chart2_data, 'def_rate'));
+$ym_det_rates = json_encode(array_column($chart2_data, 'det_rate'));
 ?>
 <!DOCTYPE html>
 <html lang="zh-Hant">
@@ -168,23 +184,23 @@ $ym_det_rates = json_encode(array_map(fn($x) => round($x['detention_rate'] * 100
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
     <style>
-    body {
-        /* 載入背景圖片並固定滿版 */
-        background: url('bg.jpg') no-repeat center center fixed;
-        background-size: cover;
-        /* 加上一層淡淡的白色遮罩，避免背景太搶眼影響文字閱讀 */
-        box-shadow: inset 0 0 0 2000px rgba(255, 255, 255, 0.25);
-    }
+        body {
+            /* 載入背景圖片並固定滿版 */
+            background: url('bg.jpg') no-repeat center center fixed !important;
+            background-size: cover !important;
+            /* 加上一層淡淡的白色遮罩，避免背景太搶眼影響文字閱讀 */
+            box-shadow: inset 0 0 0 2000px rgba(255, 255, 255, 0.25);
+        }
 
-    /* 讓卡片帶有微透明的毛玻璃質感，文字清楚又能隱約看到背景 */
-    .card {
-        background-color: rgba(255, 255, 255, 0.9) !important;
-        backdrop-filter: blur(4px);
-    }
-</style>
+        /* 讓卡片帶有微透明的毛玻璃質感，文字清楚又能隱約看到背景 */
+        .card {
+            background-color: rgba(255, 255, 255, 0.9) !important;
+            backdrop-filter: blur(4px);
+        }
+    </style>
 </head>
 
-<body class="bg-light">
+<body>
     <nav class="navbar navbar-dark bg-dark mb-4">
         <div class="container">
             <span class="navbar-brand mb-0 h1">航港安檢模擬器 (PSC Inspector)</span>
@@ -212,7 +228,7 @@ $ym_det_rates = json_encode(array_map(fn($x) => round($x['detention_rate'] * 100
                                 <select name="port_id" class="form-select" required>
                                     <?php foreach ($ports as $p): ?>
                                         <option value="<?= $p['id'] ?>">
-                                            <?= htmlspecialchars($p['port_name']) ?> (留置率: <?= $p['detention_rate'] ?>%)
+                                            <?= htmlspecialchars($p['port_name']) ?> (114年留置率: <?= $p['detention_rate'] ?>%)
                                         </option>
                                     <?php endforeach; ?>
                                 </select>
@@ -380,18 +396,32 @@ $ym_det_rates = json_encode(array_map(fn($x) => round($x['detention_rate'] * 100
                         data: <?= $ym_def_rates ?>,
                         borderColor: 'rgba(255, 193, 7, 1)',
                         backgroundColor: 'rgba(255, 193, 7, 0.2)',
-                        tension: 0.3
+                        tension: 0.3,
+                        clip: false
                     },
                     {
                         label: '留置率 (%)',
                         data: <?= $ym_det_rates ?>,
                         borderColor: 'rgba(220, 53, 69, 1)',
                         backgroundColor: 'rgba(220, 53, 69, 0.2)',
-                        tension: 0.3
+                        tension: 0.3,
+                        clip: false
                     }
                 ]
             },
-            options: { responsive: true, scales: { y: { beginAtZero: true, max: 100 } } }
+            options: {
+                responsive: true,
+                interaction: {
+                    mode: 'index',
+                    intersect: false
+                },
+                scales: {
+                    y: {
+                        beginAtZero: true,
+                        max: 100
+                    }
+                }
+            }
         });
     </script>
 </body>
