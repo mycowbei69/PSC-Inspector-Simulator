@@ -4,7 +4,7 @@
 
 系統整合了真實歷史統計數據（《114 年度港口國管制年度報告.pdf》與 2025–2026 年整合 Excel）以及檢查官即時模擬紀錄，並透過多表關聯 (`JOIN`) 與資料庫交易 (`Transaction`) 確保資料一致性。
 
-![System Architecture](./PSC__inspector_simulator.png)
+![System Architecture](PSC__inspector_simulator.png)
 
 請在 XAMPP 的 `htdocs` 資料夾下建立專案資料夾 `PSC-Inspector-Simulator`，並確認包含以下檔案：
 
