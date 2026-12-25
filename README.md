@@ -2,6 +2,8 @@
 
 這是一個基於 LAMP/WAMP 架構 (Windows/Linux, Apache, MySQL, PHP) 開發的港口國管制 (Port State Control, PSC) 安檢模擬與統計系統。專案採用 **PDO** (PHP Data Objects) 進行安全的資料庫連線，結合 **Bootstrap 5** 與 **Chart.js** 實作響應式介面與即時數據視覺化。
 
+![System Architecture](./PSC__inspector_simulator.png)
+
 系統整合了真實歷史統計數據（航港局 114 年度報告與 2025–2026 月份趨勢）與檢查官即時模擬紀錄，並透過多表關聯 (`JOIN`) 與資料庫交易 (`Transaction`) 確保資料一致性。
 
 請在 XAMPP 的 `htdocs` 資料夾下建立專案資料夾 `PSC-Inspector-Simulator`，並確認包含以下檔案：
